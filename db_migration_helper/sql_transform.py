@@ -11,7 +11,7 @@ def transform_import_sql(import_sql: str, schema_sql: str, temp_base: Path) -> s
     import_sql = re.sub(r"ALTER.*?;", "", import_sql, flags=re.IGNORECASE | re.DOTALL)
     import_sql = re.sub(
         r"\\copy\s+(\w+)\s+from\s+'([^']+)'",
-        r"COPY \1 FROM '\2' (FORMAT 'csv', DELIMITER '\t', HEADER false, NULL '\\N')",
+        r"COPY \1 FROM '\2' (FORMAT 'csv', DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULL '\\N')",
         import_sql,
         flags=re.IGNORECASE,
     )
@@ -30,7 +30,7 @@ def transform_import_sql(import_sql: str, schema_sql: str, temp_base: Path) -> s
         abs_path = (temp_base / rel).resolve()
         return (
             f"COPY {tbl} FROM '{abs_path.as_posix()}' "
-            "(FORMAT 'csv', DELIMITER '\t', HEADER false, NULL '\\N');"
+            "(FORMAT 'csv', DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULL '\\N');"
         )
 
     return copy_from_re.sub(_abs_copy, import_sql)
