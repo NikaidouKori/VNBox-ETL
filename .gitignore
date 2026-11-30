@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# DuckDB & ETL artifacts
+*.duckdb
+*.duckdb.wal
+*.zst
+import.sql
+manifest.json
+out/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

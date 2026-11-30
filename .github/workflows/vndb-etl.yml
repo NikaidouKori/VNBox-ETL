@@ -1,0 +1,149 @@
+name: Build VNDB DuckDB
+
+on:
+  schedule:
+    # 每周日 UTC 03:00（北京时间周日 11:00）自动构建最新 VNDB 数据库
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      dump_url:
+        description: "VNDB dump 下载地址"
+        required: false
+        default: "https://dl.vndb.org/dump/vndb-db-latest.tar.zst"
+      release_tag:
+        description: "发布的 GitHub Release Tag（固定 Tag 会覆盖更新资产）"
+        required: false
+        default: "vndb-data-latest"
+      zstd_level:
+        description: "zstd 压缩等级 (1-19，推荐 15)"
+        required: false
+        default: "15"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vndb-etl-${{ github.event.inputs.release_tag || 'vndb-data-latest' }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DUMP_URL: ${{ github.event.inputs.dump_url || 'https://dl.vndb.org/dump/vndb-db-latest.tar.zst' }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'vndb-data-latest' }}
+      ZSTD_LEVEL: ${{ github.event.inputs.zstd_level || '15' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install ETL dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download VNDB dump
+        id: download
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vndb-etl"
+          DUMP_FILE="${RUNNER_TEMP}/vndb-etl/vndb-db.tar.zst"
+          EFFECTIVE_URL=$(curl -fSL \
+            --retry 5 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            -o "${DUMP_FILE}" \
+            -w '%{url_effective}' \
+            "${DUMP_URL}")
+          echo "dump_file=${DUMP_FILE}" >> "$GITHUB_OUTPUT"
+          echo "effective_url=${EFFECTIVE_URL}" >> "$GITHUB_OUTPUT"
+          ls -lh "${DUMP_FILE}"
+          echo "Effective URL: ${EFFECTIVE_URL}"
+
+      - name: Run VNDB ETL
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/vndb-etl/out"
+          mkdir -p "${OUT_DIR}"
+          python db_migration_helper.py \
+            "${{ steps.download.outputs.dump_file }}" \
+            "${OUT_DIR}" \
+            --compress \
+            --zstd-level "${ZSTD_LEVEL}" \
+            --manifest "${OUT_DIR}/manifest.json" \
+            --dump-source "${{ steps.download.outputs.effective_url }}" \
+            --storage-version "v1.2.0" \
+            --memory-limit "4GB"
+          rm -f "${{ steps.download.outputs.dump_file }}"
+          ls -lh "${OUT_DIR}"
+
+      - name: Generate release notes and job summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "vndb-etl" / "out"
+          manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+
+          raw_mb = manifest["database"]["size"] / (1024 * 1024)
+          comp = manifest.get("compressed") or {}
+          comp_mb = comp.get("size", 0) / (1024 * 1024)
+          ratio = (comp.get("size", 0) / manifest["database"]["size"] * 100.0) if manifest["database"]["size"] else 0.0
+
+          lines = [
+              "## VNDB DuckDB 数据库产物",
+              "",
+              f"- **生成时间 (UTC)**: `{manifest['generated_at']}`",
+              f"- **数据来源**: `{manifest.get('dump_source') or 'unknown'}`",
+              f"- **Schema 版本**: `{manifest['schema_version']}`",
+              f"- **DuckDB 版本 / 存储格式**: `{manifest['duckdb_version']}` / `{manifest['storage_version']}`",
+              f"- **压缩包 (`{comp.get('filename', 'data.duckdb.zst')}`)**: `{comp_mb:.2f} MB` ({ratio:.1f}% of `{raw_mb:.2f} MB`)",
+              f"- **压缩包 SHA256**: `{comp.get('sha256', '')}`",
+              f"- **解压后 SHA256**: `{manifest['database']['sha256']}`",
+              "",
+              "### 表行数统计",
+              "",
+              "| 表名 | 行数 |",
+              "| :--- | ---: |",
+          ]
+          for table_name, count in manifest["tables"].items():
+              lines.append(f"| `{table_name}` | {count:,} |")
+
+          notes = "\n".join(lines) + "\n"
+          (out_dir / "release_notes.md").write_text(notes, encoding="utf-8")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(notes)
+          PY
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT_DIR="${RUNNER_TEMP}/vndb-etl/out"
+          ASSETS=(
+            "${OUT_DIR}/data.duckdb.zst"
+            "${OUT_DIR}/manifest.json"
+          )
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "VNDB Database (Latest)" \
+              --notes-file "${OUT_DIR}/release_notes.md"
+          else
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --title "VNDB Database (Latest)" \
+              --notes-file "${OUT_DIR}/release_notes.md"
+          fi
